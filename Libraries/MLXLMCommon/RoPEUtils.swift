@@ -295,7 +295,64 @@ public func initializeRope(
             )
         }
         return RoPE(dimensions: dims, traditional: traditional, base: base, scale: 1.0)
+    } else if ropeType == "proportional" {
+        // Partial rotary: only rotatedDims out of dims get positional encoding.
+        // Frequency computation uses full dims in the denominator (matches mlx-lm ProportionalRoPE).
+        let partialFactor = scalingConfig?["partial_rotary_factor"]?.asFloat() ?? 1.0
+        let rotatedDims = Int(Float(dims) * partialFactor)
+        let factor = scalingConfig?["factor"]?.asFloat() ?? 1.0
+        return ProportionalRoPE(
+            dims: dims, rotatedDims: rotatedDims, traditional: traditional, base: base,
+            factor: factor)
     } else {
         fatalError("Unsupported RoPE type: \(ropeType)")
+    }
+}
+
+/// Partial rotary positional encoding.
+///
+/// Only `rotatedDims` out of `dims` dimensions receive positional encoding.
+/// The remaining dimensions are padded with infinite frequency (identity rotation).
+///
+/// Matches `mlx_lm.models.rope_utils.ProportionalRoPE`.
+public class ProportionalRoPE: Module, OffsetLayer, ArrayOffsetLayer {
+    let dims: Int
+    let traditional: Bool
+    let _freqs: MLXArray
+
+    public init(
+        dims: Int,
+        rotatedDims: Int,
+        traditional: Bool = false,
+        base: Float = 10000.0,
+        factor: Float = 1.0
+    ) {
+        precondition(rotatedDims <= dims, "rotatedDims must be <= dims")
+        self.dims = dims
+        self.traditional = traditional
+
+        // Exponents: arange(0, rotatedDims, 2) / dims  (full dims in denominator, not rotatedDims)
+        let indices = MLXArray(stride(from: 0, to: rotatedDims, by: 2)).asType(.float32)
+        let exponents = indices / Float(dims)
+        let rotatedFreqs = factor * MLX.pow(MLXArray(base), exponents)
+
+        // Pad non-rotated dimensions with +inf (no rotation for those dims)
+        let paddingCount = (dims - rotatedDims) / 2
+        let padding = MLX.full([paddingCount], values: Float.infinity)
+        self._freqs = concatenated([rotatedFreqs, padding])
+
+        super.init()
+    }
+
+    public func callAsFunction(_ x: MLXArray, offset: Int = 0) -> MLXArray {
+        MLXFast.RoPE(
+            x, dimensions: dims, traditional: traditional,
+            base: nil, scale: 1.0, offset: offset, freqs: _freqs)
+    }
+
+    public func callAsFunction(_ x: MLXArray, offset: MLXArray) -> MLXArray {
+        MLXFast.RoPE(
+            x, dimensions: dims, traditional: traditional,
+            base: nil, scale: 1.0, offset: offset, freqs: _freqs)
     }
 }
